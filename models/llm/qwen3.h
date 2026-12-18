@@ -28,9 +28,10 @@ class Qwen3Model : public LLMModel {
 public:
     ~Qwen3Model() override;
     bool load(const std::string& model_dir) override;
-    float* forward(int token_id, int pos) override;
+    float* forward(int token_id, int pos, bool need_logits = true) override;
     void reset() override;
     int vocab_size() const override { return vocab_size_; }
+    int context_capacity() const override { return KV_CACHE_CAPACITY; }
 
 private:
     // Config

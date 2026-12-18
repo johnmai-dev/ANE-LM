@@ -9,6 +9,7 @@
 #include <ane_lm/common.h>
 #include "utils.h"
 #include "generate.h"
+#include "benchmark.h"
 #include "core/model_loader.h"
 
 // ObjC autorelease pool via C runtime API
@@ -22,10 +23,12 @@ static void print_usage(const char* prog) {
     fprintf(stderr, "  %s generate --model <path> [--prompt <text>] [options]\n", prog);
     fprintf(stderr, "  %s chat --model <path> [options]\n", prog);
     fprintf(stderr, "  %s convert --model <path>\n", prog);
+    fprintf(stderr, "  %s bench --model <path> [options]\n", prog);
     fprintf(stderr, "\nSubcommands:\n");
     fprintf(stderr, "  generate    Single-shot text generation\n");
     fprintf(stderr, "  chat        Interactive multi-turn chat\n");
     fprintf(stderr, "  convert     Convert model weights from BF16 to FP16\n");
+    fprintf(stderr, "  bench       Synthetic-token prefill/decode benchmark (CSV)\n");
     fprintf(stderr, "\nOptions:\n");
     fprintf(stderr, "  --model <path>    Path to model directory (required)\n");
     fprintf(stderr, "  --prompt <text>   Input prompt (generate only, default: \"Hello\")\n");
@@ -35,9 +38,16 @@ static void print_usage(const char* prog) {
     fprintf(stderr, "  --enable-thinking Enable thinking/reasoning mode\n");
     fprintf(stderr, "  --no-ane-cache    Disable persistent ANE compile cache\n");
     fprintf(stderr, "  -v, --verbose     Show detailed initialization info\n");
+    fprintf(stderr, "\nBenchmark options:\n");
+    fprintf(stderr, "  --prompt-tokens N[,N...] Prompt lengths (default: 128,512,1024,1920)\n");
+    fprintf(stderr, "  --gen-tokens N    Decode steps per run (default: 128)\n");
+    fprintf(stderr, "  --repeats N       Measured repeats per prompt length (default: 3)\n");
+    fprintf(stderr, "  --warmup N        Warmup runs per prompt length (default: 1)\n");
+    fprintf(stderr, "  --allow-context-overflow Allow prompt+gen beyond KV capacity\n");
     fprintf(stderr, "\nExamples:\n");
     fprintf(stderr, "  %s generate --model /path/to/Qwen3.5-0.8B --prompt \"Hello\" --max-tokens 50\n", prog);
     fprintf(stderr, "  %s chat --model /path/to/Qwen3.5-0.8B\n", prog);
+    fprintf(stderr, "  %s bench --model /path/to/Qwen3-0.6B --prompt-tokens 128,512,1024 --gen-tokens 128\n", prog);
 }
 
 struct Args {
@@ -48,6 +58,7 @@ struct Args {
     float repetition_penalty = 1.2f;
     bool ane_cache = true;
     bool enable_thinking = false;
+    BenchmarkOptions bench;
 };
 
 static Args parse_args(int argc, char* argv[], int start) {
@@ -67,6 +78,32 @@ static Args parse_args(int argc, char* argv[], int start) {
             args.enable_thinking = true;
         } else if (strcmp(argv[i], "--no-ane-cache") == 0) {
             args.ane_cache = false;
+        } else if (strcmp(argv[i], "--prompt-tokens") == 0 && i + 1 < argc) {
+            args.bench.prompt_tokens.clear();
+            const char* p = argv[++i];
+            while (*p) {
+                char* end = nullptr;
+                long value = strtol(p, &end, 10);
+                if (end == p || value <= 0) {
+                    args.bench.prompt_tokens.clear();
+                    break;
+                }
+                args.bench.prompt_tokens.push_back((int)value);
+                p = end;
+                if (*p == ',') p++;
+                else if (*p != '\0') {
+                    args.bench.prompt_tokens.clear();
+                    break;
+                }
+            }
+        } else if (strcmp(argv[i], "--gen-tokens") == 0 && i + 1 < argc) {
+            args.bench.gen_tokens = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--repeats") == 0 && i + 1 < argc) {
+            args.bench.repeats = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) {
+            args.bench.warmup = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--allow-context-overflow") == 0) {
+            args.bench.allow_context_overflow = true;
         } else if (strcmp(argv[i], "--verbose") == 0 || strcmp(argv[i], "-v") == 0) {
             g_verbose = true;
         }
@@ -215,8 +252,9 @@ int main(int argc, char* argv[]) {
     bool is_generate = (strcmp(subcmd, "generate") == 0);
     bool is_chat = (strcmp(subcmd, "chat") == 0);
     bool is_convert = (strcmp(subcmd, "convert") == 0);
+    bool is_bench = (strcmp(subcmd, "bench") == 0);
 
-    if (!is_generate && !is_chat && !is_convert) {
+    if (!is_generate && !is_chat && !is_convert && !is_bench) {
         fprintf(stderr, "Unknown subcommand: %s\n\n", subcmd);
         print_usage(argv[0]);
         objc_autoreleasePoolPop(pool);
@@ -242,13 +280,14 @@ int main(int argc, char* argv[]) {
 
     LOG("=== ane-lm: Apple Neural Engine LLM Inference ===\n");
     LOG("Model: %s\n", args.model_dir);
-    LOG("Mode: %s\n", is_chat ? "chat" : "generate");
+    LOG("Mode: %s\n", is_bench ? "bench" : (is_chat ? "chat" : "generate"));
     LOG("Temperature: %.2f, Max tokens: %d\n", args.temperature, args.max_tokens);
     LOG("ANE compile cache: %s\n", args.ane_cache ? "enabled" : "disabled");
 
     // Load model + tokenizer
     std::unique_ptr<LLMModel> model;
     Tokenizer tokenizer;
+    Timer load_timer;
     try {
         auto result = load(args.model_dir, args.ane_cache);
         model = std::move(result.first);
@@ -259,8 +298,14 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    if (is_bench) {
+        fprintf(stderr, "Model load: %.3f ms\n", load_timer.elapsed_ms());
+    }
+
     int ret;
-    if (is_chat) {
+    if (is_bench) {
+        ret = run_benchmark(*model, args.bench);
+    } else if (is_chat) {
         ret = cmd_chat(*model, tokenizer, args);
     } else {
         ret = cmd_generate(*model, tokenizer, args);

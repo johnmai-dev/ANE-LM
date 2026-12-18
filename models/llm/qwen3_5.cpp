@@ -648,7 +648,7 @@ bool Qwen35Model::forward_full_attn_core(int L, float* x, float* pre_oproj, int 
     return true;
 }
 
-float* Qwen35Model::forward(int token, int pos) {
+float* Qwen35Model::forward(int token, int pos, bool need_logits) {
     // Embedding lookup
     memcpy(x_, embed_tokens_ + (int64_t)token * hidden_size_, hidden_size_ * sizeof(float));
 
@@ -691,6 +691,12 @@ float* Qwen35Model::forward(int token, int pos) {
     }
 
     // Final norm
+    if (!need_logits) {
+        // Prefill only needs the KV/state side effects. Skip the final norm
+        // and the chunked LM head; logits_ is intentionally left stale.
+        return logits_;
+    }
+
     rmsnorm(x_, x_, final_norm_, hidden_size_, rms_eps_);
 
     // LM head

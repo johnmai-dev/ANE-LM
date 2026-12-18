@@ -53,8 +53,13 @@ void stream_generate(
     // Prefill
     Timer prefill_timer;
     float* logits = nullptr;
+    if (prompt_tokens.empty()) {
+        fprintf(stderr, "Prompt produced no tokens\n");
+        return;
+    }
     for (int i = 0; i < (int)prompt_tokens.size(); i++) {
-        logits = model.forward(prompt_tokens[i], i);
+        const bool need_logits = (i + 1 == (int)prompt_tokens.size());
+        logits = model.forward(prompt_tokens[i], i, need_logits);
         if (!logits) {
             fprintf(stderr, "Forward failed during prefill at token index %d\n", i);
             return;

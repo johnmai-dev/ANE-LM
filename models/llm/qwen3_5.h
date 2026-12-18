@@ -19,9 +19,12 @@ class LLMModel {
 public:
     virtual ~LLMModel() = default;
     virtual bool load(const std::string& model_dir) = 0;
-    virtual float* forward(int token_id, int pos) = 0;
+    // Returned logits are valid only when need_logits is true. Prefill
+    // callers should pass false for every prompt token except the last one.
+    virtual float* forward(int token_id, int pos, bool need_logits = true) = 0;
     virtual void reset() = 0;
     virtual int vocab_size() const = 0;
+    virtual int context_capacity() const { return 0; }
 };
 
 // Model-owned config (mirrors mlx-lm.cpp style)
@@ -61,9 +64,10 @@ class Qwen35Model : public LLMModel {
 public:
     ~Qwen35Model() override;
     bool load(const std::string& model_dir) override;
-    float* forward(int token_id, int pos) override;
+    float* forward(int token_id, int pos, bool need_logits = true) override;
     void reset() override;
     int vocab_size() const override { return vocab_size_; }
+    int context_capacity() const override { return KV_CACHE_CAPACITY; }
 
 private:
     // Config

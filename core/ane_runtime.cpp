@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <ftw.h>
+#include <mach/mach_time.h>
 #include "ane_runtime.h"
 #include <ane_lm/common.h>
 
@@ -108,6 +109,19 @@ static bool g_ane_ok = false;
 static int g_compile_count = 0;
 static bool g_ane_persist_cache = true;
 static int g_ane_cache_load_count = 0;
+static bool g_ane_stats_enabled = false;
+static ANEStats g_ane_stats;
+
+void ane_set_stats_enabled(bool enabled) { g_ane_stats_enabled = enabled; }
+void ane_reset_stats() { g_ane_stats = ANEStats{}; }
+ANEStats ane_stats() { return g_ane_stats; }
+
+static double ane_now_ms() {
+    static mach_timebase_info_data_t tb;
+    static std::once_flag once;
+    std::call_once(once, []() { mach_timebase_info(&tb); });
+    return (double)mach_absolute_time() * tb.numer / tb.denom / 1e6;
+}
 
 void ane_set_persist_cache(bool enabled) { g_ane_persist_cache = enabled; }
 int ane_compile_count() { return g_compile_count; }
@@ -599,6 +613,7 @@ typedef __fp16 ane_fp16_t;
 #endif
 
 bool ane_matvec(ANEKernel* k, float* output, const float* input, int in_dim, int out_dim) {
+    const double pack_start = g_ane_stats_enabled ? ane_now_ms() : 0.0;
     IOSurfaceRef in_surface = k->ioInputs[0];
     if (IOSurfaceLock(in_surface, 0, NULL) != kIOReturnSuccess) {
         fprintf(stderr, "ANE: IOSurfaceLock(input) failed\n");
@@ -617,8 +632,17 @@ bool ane_matvec(ANEKernel* k, float* output, const float* input, int in_dim, int
 #endif
     }
     IOSurfaceUnlock(in_surface, 0, NULL);
+    if (g_ane_stats_enabled) g_ane_stats.pack_ms += ane_now_ms() - pack_start;
 
-    if (!ane_eval_raw(k)) return false;
+    const double eval_start = g_ane_stats_enabled ? ane_now_ms() : 0.0;
+    const bool eval_ok = ane_eval_raw(k);
+    if (g_ane_stats_enabled) {
+        g_ane_stats.eval_count++;
+        g_ane_stats.eval_ms += ane_now_ms() - eval_start;
+    }
+    if (!eval_ok) return false;
+
+    const double unpack_start = g_ane_stats_enabled ? ane_now_ms() : 0.0;
 
     IOSurfaceRef out_surface = k->ioOutputs[0];
     if (IOSurfaceLock(out_surface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
@@ -638,6 +662,7 @@ bool ane_matvec(ANEKernel* k, float* output, const float* input, int in_dim, int
 #endif
     }
     IOSurfaceUnlock(out_surface, kIOSurfaceLockReadOnly, NULL);
+    if (g_ane_stats_enabled) g_ane_stats.unpack_ms += ane_now_ms() - unpack_start;
 
     return true;
 }

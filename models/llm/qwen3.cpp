@@ -476,7 +476,7 @@ bool Qwen3Model::forward_full_attn_core(int L, float* x, float* pre_oproj, int p
     return true;
 }
 
-float* Qwen3Model::forward(int token_id, int pos) {
+float* Qwen3Model::forward(int token_id, int pos, bool need_logits) {
     memcpy(x_, embed_tokens_ + (int64_t)token_id * hidden_size_, hidden_size_ * sizeof(float));
 
     float* pre_oproj = scratch_attn_;
@@ -509,6 +509,12 @@ float* Qwen3Model::forward(int token_id, int pos) {
         for (int i = 0; i < hidden_size_; i++) {
             x_[i] += mlp_out[i];
         }
+    }
+
+    if (!need_logits) {
+        // Prefill only needs the KV/state side effects. Skip the final norm
+        // and the chunked LM head; logits_ is intentionally left stale.
+        return logits_;
     }
 
     rmsnorm(x_, x_, final_norm_, hidden_size_, rms_eps_);

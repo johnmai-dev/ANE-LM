@@ -1,4 +1,11 @@
 #include "cpu_ops.h"
+#include <thread>
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <vector>
+#include <algorithm>
 #include <alloca.h>
 
 namespace ane_lm {
@@ -162,9 +169,10 @@ void gqa_attention(float* out, const float* q,
     if (first_span > cache_len) first_span = cache_len;
     int second_span = cache_len - first_span;
 
-    float* scores = (float*)alloca(cache_len * sizeof(float));
-
-    for (int h = 0; h < n_heads; h++) {
+    // Heads are independent; parallelize for long contexts where the
+    // quadratic CPU attention dominates chunked-prefill time.
+    auto head_work = [&](int h) {
+        float* scores = (float*)alloca(cache_len * sizeof(float));
         int kv_h = h / groups;
         const float* qh = q + (size_t)h * q_head_stride;
         float* oh = out + h * head_dim;
@@ -198,6 +206,64 @@ void gqa_attention(float* out, const float* q,
             float sv = scores[t];
             cblas_saxpy(head_dim, sv, vh, 1, oh, 1);
         }
+    };
+    if (cache_len >= 256 && n_heads > 1) {
+        // Persistent pool: spawning threads per attention call would cost
+        // more than the work at moderate context lengths.
+        struct Pool {
+            std::mutex m;
+            std::condition_variable cv_work, cv_done;
+            std::function<void(int)> job;
+            std::atomic<int> next{0};
+            int total = 0;
+            int remaining_workers = 0;
+            uint64_t generation = 0;
+            Pool() {
+                for (int i = 0; i < 7; i++) {
+                    std::thread([this]() {
+                        uint64_t seen = 0;
+                        for (;;) {
+                            std::function<void(int)> job;
+                            {
+                                std::unique_lock<std::mutex> lk(m);
+                                cv_work.wait(lk, [&] { return generation != seen; });
+                                seen = generation;
+                                job = this->job;
+                            }
+                            for (;;) {
+                                int h = next.fetch_add(1);
+                                if (h >= total) break;
+                                job(h);
+                            }
+                            std::lock_guard<std::mutex> lk(m);
+                            if (--remaining_workers == 0) cv_done.notify_one();
+                        }
+                    }).detach();
+                }
+            }
+            void run(std::function<void(int)> job_, int total_) {
+                {
+                    std::lock_guard<std::mutex> lk(m);
+                    job = std::move(job_);
+                    total = total_;
+                    next.store(0);
+                    remaining_workers = 7;
+                    generation++;
+                }
+                cv_work.notify_all();
+                for (;;) {
+                    int h = next.fetch_add(1);
+                    if (h >= total) break;
+                    job(h);
+                }
+                std::unique_lock<std::mutex> lk(m);
+                cv_done.wait(lk, [&] { return remaining_workers == 0; });
+            }
+        };
+        static Pool pool;
+        pool.run(head_work, n_heads);
+    } else {
+        for (int h = 0; h < n_heads; h++) head_work(h);
     }
 }
 

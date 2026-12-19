@@ -49,13 +49,10 @@ bool run_once(LLMModel& model, const std::vector<int>& prompt,
     ane_reset_stats();
     Timer prefill_timer;
     float* logits = nullptr;
-    for (int i = 0; i < (int)prompt.size(); i++) {
-        const bool need_logits = (i + 1 == (int)prompt.size());
-        logits = model.forward(prompt[i], i, need_logits);
-        if (!logits) {
-            fprintf(stderr, "benchmark: prefill failed at token %d\n", i);
-            return false;
-        }
+    logits = model.prefill(prompt, 0);
+    if (!logits) {
+        fprintf(stderr, "benchmark: prefill failed\n");
+        return false;
     }
     result->prefill_ms = prefill_timer.elapsed_ms();
     result->prefill_stats = ane_stats();

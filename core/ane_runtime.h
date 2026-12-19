@@ -64,6 +64,11 @@ ANEKernel* ane_compile_fused_ffn_blob(const std::string& gate_path, const std::s
 
 // Kernel execution
 bool ane_matvec(ANEKernel* k, float* output, const float* input, int in_dim, int out_dim);
+// Batch execution for chunked prefill: up to ANE_SPATIAL tokens share one
+// eval, one token per spatial position. Input/output are token-major:
+// in[s * in_dim + c], out[s * out_dim + c].
+bool ane_matbatch(ANEKernel* k, float* output, const float* input,
+                  int in_dim, int out_dim, int batch);
 
 // Kernel cleanup
 void ane_free(ANEKernel* k);

@@ -22,6 +22,17 @@ public:
     // Returned logits are valid only when need_logits is true. Prefill
     // callers should pass false for every prompt token except the last one.
     virtual float* forward(int token_id, int pos, bool need_logits = true) = 0;
+    // Prefill a whole prompt starting at pos0; returns logits for the
+    // last prompt token. Default is token-by-token; models with chunked
+    // prefill override it.
+    virtual float* prefill(const std::vector<int>& tokens, int pos0) {
+        float* logits = nullptr;
+        for (int i = 0; i < (int)tokens.size(); i++) {
+            logits = forward(tokens[i], pos0 + i, i + 1 == (int)tokens.size());
+            if (!logits) return nullptr;
+        }
+        return logits;
+    }
     virtual void reset() = 0;
     virtual int vocab_size() const = 0;
     virtual int context_capacity() const { return 0; }
@@ -65,6 +76,7 @@ public:
     ~Qwen35Model() override;
     bool load(const std::string& model_dir) override;
     float* forward(int token_id, int pos, bool need_logits = true) override;
+    float* prefill(const std::vector<int>& tokens, int pos0) override;
     void reset() override;
     int vocab_size() const override { return vocab_size_; }
     int context_capacity() const override { return KV_CACHE_CAPACITY; }
@@ -96,7 +108,7 @@ private:
 
     static constexpr int MAX_SEQ_LEN = 4096;
     static constexpr int KV_CACHE_CAPACITY = 2048;
-    static constexpr int LM_HEAD_ANE_CHUNK_MAX = 16384;
+    static constexpr int LM_HEAD_ANE_CHUNK_MAX = 32768;
 
     std::vector<LayerType> layer_types_;
 
@@ -174,7 +186,9 @@ private:
     void free_lm_head_ane();
 
     bool forward_deltanet_core(int L, float* x, float* pre_oproj);
+    bool deltanet_core_from_qkv(int L, float* x, float* qkv_z, float* pre_oproj);
     bool forward_full_attn_core(int L, float* x, float* pre_oproj, int pos);
+    bool full_attn_core_from_qkv(int L, float* qkv_buf, float* pre_oproj, int pos);
 };
 
 } // namespace ane_lm

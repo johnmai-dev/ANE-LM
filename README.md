@@ -65,6 +65,42 @@ Model load time is printed to stderr. Run once with `--no-ane-cache` and once
 with the cache enabled to separate cold-compile from warm-cache behavior.
 Energy is not measured by `bench`; use `powermetrics` externally when needed.
 
+## Performance
+
+Measured on MacBook Pro (Apple M1 Pro, 32 GB, macOS 27.3), `bench` mode,
+128 generated tokens, median of 3 repeats after 1 warmup:
+
+| Model | Prompt tokens | Prefill tok/s | Decode tok/s |
+|---|---:|---:|---:|
+| Qwen3-0.6B | 128 | 217.0 | 12.21 |
+| Qwen3-0.6B | 512 | 186.0 | 12.37 |
+| Qwen3-0.6B | 1024 | 168.8 | 12.62 |
+| Qwen3-0.6B | 1920 | 126.0 | 11.86 |
+| Qwen3.5-0.8B | 128 | 162.1 | 12.20 |
+| Qwen3.5-0.8B | 512 | 181.1 | 14.13 |
+| Qwen3.5-0.8B | 1024 | 163.1 | 13.51 |
+| Qwen3.5-0.8B | 1920 | 132.4 | 12.48 |
+
+Prefill is chunked: projections, output projection and FFN run 32 tokens
+per ANE evaluation (the MIL spatial dimension), while attention, KV cache
+and Qwen3.5 DeltaNet recurrence stay on CPU in token order. CPU attention
+heads run on a persistent thread pool for contexts of 256+ tokens.
+
+## Implementation notes
+
+- Fused projections (QKV, gate+up, DeltaNet qkv+z) concatenate weight rows
+  CPU-side into a single matmul kernel instead of multi-weight MIL graphs.
+  On macOS 27.3 the private ANE compiler rejects three-weight-blob graphs
+  with realistic (incompressible) weights
+  (`verifyBundleAtPath: invalid model`); single-blob graphs compile fine.
+  The FFN therefore runs as gate+up matmul, CPU SiLU*mul, down matmul.
+- Keeping the resident ANE model count low matters: around ~150 resident
+  models, evaluations start aborting on macOS 27.3. Row-concatenated
+  projections and 32768-row LM-head chunks keep the count down, and a
+  failed evaluation is retried with a short pause as a safety net.
+- Prefill skips the final norm and LM head for all but the last prompt
+  token.
+
 ## Requirements
 
 - macOS 13.0+

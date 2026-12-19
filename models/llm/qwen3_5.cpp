@@ -520,6 +520,12 @@ bool Qwen35Model::forward_deltanet_core(int L, float* x, float* pre_oproj) {
         fprintf(stderr, "ANE first_proj eval failed at layer %d (DeltaNet)\n", L);
         return false;
     }
+    return deltanet_core_from_qkv(L, x, qkv_z, pre_oproj);
+}
+
+bool Qwen35Model::deltanet_core_from_qkv(int L, float* x, float* qkv_z, float* pre_oproj) {
+    auto& dw = layers_[L].deltanet;
+    auto& st = delta_states_[L];
 
     float* mixed_qkv = qkv_z;
     float* z = qkv_z + lin_qkv_dim_;
@@ -591,6 +597,12 @@ bool Qwen35Model::forward_full_attn_core(int L, float* x, float* pre_oproj, int 
         fprintf(stderr, "ANE first_proj eval failed at layer %d (FullAttn)\n", L);
         return false;
     }
+    return full_attn_core_from_qkv(L, qkv_buf, pre_oproj, pos);
+}
+
+bool Qwen35Model::full_attn_core_from_qkv(int L, float* qkv_buf, float* pre_oproj, int pos) {
+    auto& fw = layers_[L].full_attn;
+    auto& cache = kv_caches_[L];
 
     float* q_gate_raw = qkv_buf;
     float* k_raw = qkv_buf + full_q_dim_;
@@ -722,6 +734,78 @@ float* Qwen35Model::forward(int token, int pos, bool need_logits) {
     }
 
     return logits_;
+}
+
+
+// Chunked prefill: projections, o_proj and FFN run batched (32 tokens
+// per ANE eval); DeltaNet recurrence/conv and full-attention KV/attention
+// stay on CPU per token, in order, so state semantics match forward().
+float* Qwen35Model::prefill(const std::vector<int>& tokens, int pos0) {
+    const int n = (int)tokens.size();
+    if (n == 0) return nullptr;
+    const int chunk_max = ANE_SPATIAL;
+    const int proj_dim = std::max(lin_qkv_dim_ + lin_total_val_,
+                                  full_q_dim_ + full_kv_dim_ * 2);
+    const int attn_dim_max = std::max(lin_total_val_, full_out_dim_);
+    std::vector<float> xb((size_t)chunk_max * hidden_size_);
+    std::vector<float> xnb((size_t)chunk_max * hidden_size_);
+    std::vector<float> projb((size_t)chunk_max * proj_dim);
+    std::vector<float> attnb((size_t)chunk_max * attn_dim_max);
+    std::vector<float> outb((size_t)chunk_max * hidden_size_);
+
+    int done = 0;
+    while (done < n - 1) {
+        int batch = std::min(chunk_max, n - 1 - done);
+        for (int s = 0; s < batch; s++) {
+            memcpy(xb.data() + (size_t)s * hidden_size_,
+                   embed_tokens_ + (int64_t)tokens[done + s] * hidden_size_,
+                   hidden_size_ * sizeof(float));
+        }
+        for (int L = 0; L < num_layers_; L++) {
+            bool linear = layer_types_[L] == LayerType::LinearAttention;
+            int pdim = linear ? lin_qkv_dim_ + lin_total_val_
+                              : full_q_dim_ + full_kv_dim_ * 2;
+            int adim = linear ? lin_total_val_ : full_out_dim_;
+            for (int s = 0; s < batch; s++) {
+                rmsnorm(xnb.data() + (size_t)s * hidden_size_,
+                        xb.data() + (size_t)s * hidden_size_,
+                        layers_[L].input_layernorm, hidden_size_, rms_eps_);
+            }
+            if (!ane_matbatch(ane_layers_[L].first_proj, projb.data(), xnb.data(),
+                              hidden_size_, pdim, batch)) {
+                fprintf(stderr, "ANE first_proj batch eval failed at layer %d\n", L);
+                return nullptr;
+            }
+            for (int s = 0; s < batch; s++) {
+                float* pre = attnb.data() + (size_t)s * adim;
+                bool ok = linear
+                    ? deltanet_core_from_qkv(L, xnb.data() + (size_t)s * hidden_size_,
+                                             projb.data() + (size_t)s * pdim, pre)
+                    : full_attn_core_from_qkv(L, projb.data() + (size_t)s * pdim, pre,
+                                              pos0 + done + s);
+                if (!ok) return nullptr;
+            }
+            if (!ane_matbatch(ane_layers_[L].o_proj, outb.data(), attnb.data(),
+                              adim, hidden_size_, batch)) {
+                fprintf(stderr, "ANE o_proj batch eval failed at layer %d\n", L);
+                return nullptr;
+            }
+            for (size_t i = 0; i < (size_t)batch * hidden_size_; i++) xb[i] += outb[i];
+            for (int s = 0; s < batch; s++) {
+                rmsnorm(xnb.data() + (size_t)s * hidden_size_,
+                        xb.data() + (size_t)s * hidden_size_,
+                        layers_[L].post_attention_layernorm, hidden_size_, rms_eps_);
+            }
+            if (!ane_matbatch(ane_layers_[L].fused_ffn, outb.data(), xnb.data(),
+                              hidden_size_, hidden_size_, batch)) {
+                fprintf(stderr, "ANE fused_ffn batch eval failed at layer %d\n", L);
+                return nullptr;
+            }
+            for (size_t i = 0; i < (size_t)batch * hidden_size_; i++) xb[i] += outb[i];
+        }
+        done += batch;
+    }
+    return forward(tokens[n - 1], pos0 + n - 1, true);
 }
 
 } // namespace ane_lm

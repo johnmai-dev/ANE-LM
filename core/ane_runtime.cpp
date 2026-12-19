@@ -9,10 +9,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
+#include <cmath>
 #include <mutex>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <ftw.h>
+#include <mach/mach_time.h>
 #include "ane_runtime.h"
 #include <ane_lm/common.h>
 
@@ -99,6 +102,14 @@ struct ANEKernel {
     int nInputs, nOutputs;
     size_t* inputBytes;
     size_t* outputBytes;
+    // Composite kernels (macOS 27.3 workaround, see ane_compile_fused_ffn):
+    // kind 0 = single ANE model above; 1 = FFN split (gate+up, CPU SiLU, down);
+    // 2 = fused_3 split (a+b, then c). Sub-kernels are kind 0.
+    int kind = 0;
+    ANEKernel* sub1 = nullptr;
+    ANEKernel* sub2 = nullptr;
+    int dim_a = 0, dim_b = 0, dim_c = 0;  // FFN: dim, inter, - ; fused_3: a,b,c out
+    std::vector<float> scratch;
 };
 
 // ============ Global state ============
@@ -108,6 +119,19 @@ static bool g_ane_ok = false;
 static int g_compile_count = 0;
 static bool g_ane_persist_cache = true;
 static int g_ane_cache_load_count = 0;
+static bool g_ane_stats_enabled = false;
+static ANEStats g_ane_stats;
+
+void ane_set_stats_enabled(bool enabled) { g_ane_stats_enabled = enabled; }
+void ane_reset_stats() { g_ane_stats = ANEStats{}; }
+ANEStats ane_stats() { return g_ane_stats; }
+
+static double ane_now_ms() {
+    static mach_timebase_info_data_t tb;
+    static std::once_flag once;
+    std::call_once(once, []() { mach_timebase_info(&tb); });
+    return (double)mach_absolute_time() * tb.numer / tb.denom / 1e6;
+}
 
 void ane_set_persist_cache(bool enabled) { g_ane_persist_cache = enabled; }
 int ane_compile_count() { return g_compile_count; }
@@ -226,7 +250,7 @@ static id build_weight_dict_2(
     return ns_dict(keys, values, 2);
 }
 
-static id build_weight_dict_3(
+[[maybe_unused]] static id build_weight_dict_3(
     const uint16_t* bf16_a, int numel_a, const char* name_a,
     const uint16_t* bf16_b, int numel_b, const char* name_b,
     const uint16_t* bf16_c, int numel_c, const char* name_c)
@@ -314,7 +338,7 @@ static id mil_gen_fused_2(int a_out, int b_out, int in_dim) {
     return ns_data(buf, n);
 }
 
-static id mil_gen_fused_3(int a_out, int b_out, int c_out, int in_dim) {
+[[maybe_unused]] static id mil_gen_fused_3(int a_out, int b_out, int c_out, int in_dim) {
     int total_out = a_out + b_out + c_out;
     char buf[8192];
     int n = snprintf(buf, sizeof(buf),
@@ -360,7 +384,7 @@ static id mil_gen_fused_3(int a_out, int b_out, int c_out, int in_dim) {
     return ns_data(buf, n);
 }
 
-static id mil_gen_fused_ffn(int dim, int inter_ch) {
+[[maybe_unused]] static id mil_gen_fused_ffn(int dim, int inter_ch) {
     char buf[8192];
     int n = snprintf(buf, sizeof(buf),
         MIL_HEADER
@@ -582,6 +606,17 @@ static bool ane_eval_raw(ANEKernel* k) {
     bool ok = ((bool(*)(id,SEL,unsigned int,id,id,id*))objc_msgSend)(
         k->model, sel("evaluateWithQoS:options:request:error:"),
         21, ns_empty_dict(), k->request, &e);
+    for (int attempt = 0; !ok && attempt < 3; attempt++) {
+        // macOS 27.3 occasionally aborts evals of freshly loaded
+        // models (Code=47, underlying=0x15), deterministically for
+        // some kernels on first use. Retry with a short pause; only
+        // report if every retry also fails.
+        usleep(100000);
+        e = nullptr;
+        ok = ((bool(*)(id,SEL,unsigned int,id,id,id*))objc_msgSend)(
+            k->model, sel("evaluateWithQoS:options:request:error:"),
+            21, ns_empty_dict(), k->request, &e);
+    }
     if (!ok) {
         fprintf(stderr, "ANE eval failed: %s\n",
             e ? to_cstr(((id(*)(id,SEL))objc_msgSend)(e, sel("description"))) : "unknown");
@@ -599,6 +634,27 @@ typedef __fp16 ane_fp16_t;
 #endif
 
 bool ane_matvec(ANEKernel* k, float* output, const float* input, int in_dim, int out_dim) {
+    if (k->kind == 1) {
+        // FFN split: sub1 = fused gate+up (out 2*inter), CPU SiLU*mul,
+        // sub2 = down matmul (inter -> dim).
+        int inter = k->dim_b;
+        if (!ane_matvec(k->sub1, k->scratch.data(), input, in_dim, 2 * inter))
+            return false;
+        float* hid = k->scratch.data() + 2 * inter;
+        for (int i = 0; i < inter; i++) {
+            float ga = k->scratch[i];
+            hid[i] = ga / (1.0f + expf(-ga)) * k->scratch[inter + i];
+        }
+        return ane_matvec(k->sub2, output, hid, inter, out_dim);
+    }
+    if (k->kind == 2) {
+        // fused_3 split: sub1 = fused a+b, sub2 = c matmul.
+        if (!ane_matvec(k->sub1, output, input, in_dim, k->dim_a + k->dim_b))
+            return false;
+        return ane_matvec(k->sub2, output + k->dim_a + k->dim_b, input,
+                          in_dim, k->dim_c);
+    }
+    const double pack_start = g_ane_stats_enabled ? ane_now_ms() : 0.0;
     IOSurfaceRef in_surface = k->ioInputs[0];
     if (IOSurfaceLock(in_surface, 0, NULL) != kIOReturnSuccess) {
         fprintf(stderr, "ANE: IOSurfaceLock(input) failed\n");
@@ -617,8 +673,17 @@ bool ane_matvec(ANEKernel* k, float* output, const float* input, int in_dim, int
 #endif
     }
     IOSurfaceUnlock(in_surface, 0, NULL);
+    if (g_ane_stats_enabled) g_ane_stats.pack_ms += ane_now_ms() - pack_start;
 
-    if (!ane_eval_raw(k)) return false;
+    const double eval_start = g_ane_stats_enabled ? ane_now_ms() : 0.0;
+    const bool eval_ok = ane_eval_raw(k);
+    if (g_ane_stats_enabled) {
+        g_ane_stats.eval_count++;
+        g_ane_stats.eval_ms += ane_now_ms() - eval_start;
+    }
+    if (!eval_ok) return false;
+
+    const double unpack_start = g_ane_stats_enabled ? ane_now_ms() : 0.0;
 
     IOSurfaceRef out_surface = k->ioOutputs[0];
     if (IOSurfaceLock(out_surface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
@@ -638,12 +703,89 @@ bool ane_matvec(ANEKernel* k, float* output, const float* input, int in_dim, int
 #endif
     }
     IOSurfaceUnlock(out_surface, kIOSurfaceLockReadOnly, NULL);
+    if (g_ane_stats_enabled) g_ane_stats.unpack_ms += ane_now_ms() - unpack_start;
 
+    return true;
+}
+
+bool ane_matbatch(ANEKernel* k, float* output, const float* input,
+                  int in_dim, int out_dim, int batch) {
+    if (batch <= 0 || batch > ANE_SPATIAL) return false;
+    if (batch == 1) return ane_matvec(k, output, input, in_dim, out_dim);
+    if (k->kind == 1) {
+        int inter = k->dim_b;
+        float* gu = k->scratch.data();
+        float* hid = gu + 2 * (size_t)inter * ANE_SPATIAL;
+        if (!ane_matbatch(k->sub1, gu, input, in_dim, 2 * inter, batch))
+            return false;
+        for (int s = 0; s < batch; s++) {
+            const float* g = gu + (size_t)s * 2 * inter;
+            float* h = hid + (size_t)s * inter;
+            for (int i = 0; i < inter; i++) {
+                float ga = g[i];
+                h[i] = ga / (1.0f + expf(-ga)) * g[inter + i];
+            }
+        }
+        return ane_matbatch(k->sub2, output, hid, inter, out_dim, batch);
+    }
+    if (k->kind != 0) return false;
+    const double pack_start = g_ane_stats_enabled ? ane_now_ms() : 0.0;
+    IOSurfaceRef in_surface = k->ioInputs[0];
+    if (IOSurfaceLock(in_surface, 0, NULL) != kIOReturnSuccess) return false;
+    uint16_t* in_base = (uint16_t*)IOSurfaceGetBaseAddress(in_surface);
+#if ANE_USE_NATIVE_FP16
+    ane_fp16_t* in_base_h = (ane_fp16_t*)in_base;
+#endif
+    for (int c = 0; c < in_dim; c++) {
+        for (int s = 0; s < batch; s++) {
+#if ANE_USE_NATIVE_FP16
+            in_base_h[c * ANE_SPATIAL + s] = (ane_fp16_t)input[(size_t)s * in_dim + c];
+#else
+            in_base[c * ANE_SPATIAL + s] = f32_to_f16(input[(size_t)s * in_dim + c]);
+#endif
+        }
+    }
+    IOSurfaceUnlock(in_surface, 0, NULL);
+    if (g_ane_stats_enabled) g_ane_stats.pack_ms += ane_now_ms() - pack_start;
+
+    const double eval_start = g_ane_stats_enabled ? ane_now_ms() : 0.0;
+    const bool eval_ok = ane_eval_raw(k);
+    if (g_ane_stats_enabled) {
+        g_ane_stats.eval_count++;
+        g_ane_stats.eval_ms += ane_now_ms() - eval_start;
+    }
+    if (!eval_ok) return false;
+
+    const double unpack_start = g_ane_stats_enabled ? ane_now_ms() : 0.0;
+    IOSurfaceRef out_surface = k->ioOutputs[0];
+    if (IOSurfaceLock(out_surface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess)
+        return false;
+    const uint16_t* out_base = (const uint16_t*)IOSurfaceGetBaseAddress(out_surface);
+#if ANE_USE_NATIVE_FP16
+    const ane_fp16_t* out_base_h = (const ane_fp16_t*)out_base;
+#endif
+    for (int c = 0; c < out_dim; c++) {
+        for (int s = 0; s < batch; s++) {
+#if ANE_USE_NATIVE_FP16
+            output[(size_t)s * out_dim + c] = (float)out_base_h[c * ANE_SPATIAL + s];
+#else
+            output[(size_t)s * out_dim + c] = f16_to_f32(out_base[c * ANE_SPATIAL + s]);
+#endif
+        }
+    }
+    IOSurfaceUnlock(out_surface, kIOSurfaceLockReadOnly, NULL);
+    if (g_ane_stats_enabled) g_ane_stats.unpack_ms += ane_now_ms() - unpack_start;
     return true;
 }
 
 void ane_free(ANEKernel* k) {
     if (!k) return;
+    if (k->kind != 0) {
+        ane_free(k->sub1);
+        ane_free(k->sub2);
+        delete k;
+        return;
+    }
     id e = nullptr;
     ((bool(*)(id,SEL,unsigned int,id*))objc_msgSend)(
         k->model, sel("unloadWithQoS:error:"), 21, &e);
@@ -679,55 +821,81 @@ ANEKernel* ane_compile_matmul(const uint16_t* bf16_weights, int out_dim, int in_
     return r;
 }
 
+// Fused projections are compiled as a single matmul over row-concatenated
+// weights: one weight blob and one ANE model instead of a multi-blob
+// graph. Besides avoiding the macOS 27.3 multi-blob compile failure,
+// this halves the number of loaded ANE models, which matters because
+// evals start aborting (Code=47) once ~145 models are resident.
+static ANEKernel* compile_concat_matmul(
+    const uint16_t* const* parts, const int* part_outs, int n_parts, int in_dim) {
+    int total_out = 0;
+    for (int i = 0; i < n_parts; i++) total_out += part_outs[i];
+    std::vector<uint16_t> cat((size_t)total_out * in_dim);
+    size_t off = 0;
+    for (int i = 0; i < n_parts; i++) {
+        size_t n = (size_t)part_outs[i] * in_dim;
+        memcpy(cat.data() + off, parts[i], n * sizeof(uint16_t));
+        off += n;
+    }
+    return ane_compile_matmul(cat.data(), total_out, in_dim);
+}
+
 ANEKernel* ane_compile_fused_2(const uint16_t* bf16_a, int a_out,
                                 const uint16_t* bf16_b, int b_out,
                                 int in_dim) {
-    void* pool = objc_autoreleasePoolPush();
-    id wdict = build_weight_dict_2(bf16_a, a_out * in_dim, "wa",
-                                    bf16_b, b_out * in_dim, "wb");
-    id mil = mil_gen_fused_2(a_out, b_out, in_dim);
-    size_t in_bytes = (size_t)in_dim * SP * sizeof(uint16_t);
-    size_t out_bytes = (size_t)(a_out + b_out) * SP * sizeof(uint16_t);
-    ANEKernel* r = ane_compile_raw(mil, wdict, 1, &in_bytes, 1, &out_bytes);
-    objc_autoreleasePoolPop(pool);
-    return r;
+    const uint16_t* parts[2] = {bf16_a, bf16_b};
+    const int outs[2] = {a_out, b_out};
+    return compile_concat_matmul(parts, outs, 2, in_dim);
+}
+
+// macOS 27.3's ANE compiler rejects bundles containing 3 weight files
+// when the weights are incompressible ("verifyBundleAtPath: invalid
+// model"); 1-2 weight files compile fine, and constant weights pass
+// only because they compress. Graphs that used 3 blobs (fused_3 QKV,
+// fused_ffn) are therefore split into <=2-blob sub-kernels behind the
+// same ANEKernel handle: FFN becomes fused gate+up, CPU SiLU*mul, down
+// matmul; fused_3 becomes fused a+b plus a c matmul. This costs one
+// extra ANE eval per FFN/QKV but keeps the model code unchanged.
+static ANEKernel* make_composite(int kind, ANEKernel* sub1, ANEKernel* sub2,
+                                 int dim_a, int dim_b, int dim_c) {
+    if (!sub1 || !sub2) {
+        ane_free(sub1);
+        ane_free(sub2);
+        return nullptr;
+    }
+    ANEKernel* k = new ANEKernel();
+    k->model = nullptr;
+    k->ioInputs = nullptr;
+    k->ioOutputs = nullptr;
+    k->request = nullptr;
+    k->nInputs = 0;
+    k->nOutputs = 0;
+    k->inputBytes = nullptr;
+    k->outputBytes = nullptr;
+    k->kind = kind;
+    k->sub1 = sub1;
+    k->sub2 = sub2;
+    k->dim_a = dim_a;
+    k->dim_b = dim_b;
+    k->dim_c = dim_c;
+    if (kind == 1) k->scratch.resize(3 * (size_t)dim_b * ANE_SPATIAL);
+    return k;
 }
 
 ANEKernel* ane_compile_fused_3(const uint16_t* bf16_a, int a_out,
                                 const uint16_t* bf16_b, int b_out,
                                 const uint16_t* bf16_c, int c_out,
                                 int in_dim) {
-    void* pool = objc_autoreleasePoolPush();
-    id wdict = build_weight_dict_3(bf16_a, a_out * in_dim, "wa",
-                                    bf16_b, b_out * in_dim, "wb",
-                                    bf16_c, c_out * in_dim, "wc");
-    id mil = mil_gen_fused_3(a_out, b_out, c_out, in_dim);
-    size_t in_bytes = (size_t)in_dim * SP * sizeof(uint16_t);
-    size_t out_bytes = (size_t)(a_out + b_out + c_out) * SP * sizeof(uint16_t);
-    ANEKernel* r = ane_compile_raw(mil, wdict, 1, &in_bytes, 1, &out_bytes);
-    objc_autoreleasePoolPop(pool);
-    return r;
+    const uint16_t* parts[3] = {bf16_a, bf16_b, bf16_c};
+    const int outs[3] = {a_out, b_out, c_out};
+    return compile_concat_matmul(parts, outs, 3, in_dim);
 }
 
 ANEKernel* ane_compile_fused_ffn(const uint16_t* gate_bf16, const uint16_t* up_bf16,
                                   const uint16_t* down_bf16, int dim, int inter_ch) {
-    void* pool = objc_autoreleasePoolPush();
-    id wg = build_weight_blob(gate_bf16, inter_ch * dim);
-    id wu = build_weight_blob(up_bf16, inter_ch * dim);
-    id wd = build_weight_blob(down_bf16, dim * inter_ch);
-
-    id keys[]   = { ns_str("@model_path/weights/wg.bin"),
-                    ns_str("@model_path/weights/wu.bin"),
-                    ns_str("@model_path/weights/wd.bin") };
-    id values[] = { ns_weight_entry(wg), ns_weight_entry(wu), ns_weight_entry(wd) };
-    id wdict = ns_dict(keys, values, 3);
-
-    id mil = mil_gen_fused_ffn(dim, inter_ch);
-    size_t in_size = (size_t)dim * SP * sizeof(uint16_t);
-    size_t out_size = (size_t)dim * SP * sizeof(uint16_t);
-    ANEKernel* r = ane_compile_raw(mil, wdict, 1, &in_size, 1, &out_size);
-    objc_autoreleasePoolPop(pool);
-    return r;
+    ANEKernel* gu = ane_compile_fused_2(gate_bf16, inter_ch, up_bf16, inter_ch, dim);
+    ANEKernel* down = ane_compile_matmul(down_bf16, dim, inter_ch);
+    return make_composite(1, gu, down, dim, inter_ch, 0);
 }
 
 // ============ Blob file loading ============
@@ -768,7 +936,7 @@ static id blob_weight_dict_2(const std::string& a_path, const char* name_a,
     return ns_dict(keys, values, 2);
 }
 
-static id blob_weight_dict_3(const std::string& a_path, const char* name_a,
+[[maybe_unused]] static id blob_weight_dict_3(const std::string& a_path, const char* name_a,
                               const std::string& b_path, const char* name_b,
                               const std::string& c_path, const char* name_c) {
     id ba = load_blob_file(a_path);
@@ -798,55 +966,71 @@ ANEKernel* ane_compile_matmul_blob(const std::string& blob_path, int out_dim, in
     return r;
 }
 
-ANEKernel* ane_compile_fused_2_blob(const std::string& a_path, int a_out,
-                                     const std::string& b_path, int b_out,
-                                     int in_dim) {
+// Blob-file variant of compile_concat_matmul: pre-converted blobs hold
+// fp16 data after a 128-byte header; concatenate the data sections into
+// a single new blob.
+static ANEKernel* compile_concat_matmul_blob(
+    const std::string* paths, const int* part_outs, int n_parts, int in_dim) {
     void* pool = objc_autoreleasePoolPush();
-    id wdict = blob_weight_dict_2(a_path, "wa", b_path, "wb");
-    if (!wdict) { objc_autoreleasePoolPop(pool); return nullptr; }
-    id mil = mil_gen_fused_2(a_out, b_out, in_dim);
+    int total_out = 0;
+    for (int i = 0; i < n_parts; i++) total_out += part_outs[i];
+    size_t wsize = (size_t)total_out * in_dim * 2;
+    uint8_t* buf = (uint8_t*)calloc(128 + wsize, 1);
+    buf[0] = 0x01; buf[4] = 0x02;
+    uint8_t* chunk = buf + 64;
+    chunk[0] = 0xEF; chunk[1] = 0xBE; chunk[2] = 0xAD; chunk[3] = 0xDE;
+    chunk[4] = 0x01;
+    *(uint32_t*)(chunk + 8) = (uint32_t)wsize;
+    *(uint32_t*)(chunk + 16) = 128;
+    size_t off = 128;
+    for (int i = 0; i < n_parts; i++) {
+        id blob = load_blob_file(paths[i]);
+        size_t need = (size_t)part_outs[i] * in_dim * 2;
+        unsigned long len = blob
+            ? ((unsigned long(*)(id,SEL))objc_msgSend)(blob, sel("length")) : 0;
+        if (!blob || len < 128 + need) {
+            free(buf);
+            objc_autoreleasePoolPop(pool);
+            return nullptr;
+        }
+        memcpy(buf + off,
+               (const uint8_t*)((const void*(*)(id,SEL))objc_msgSend)(blob, sel("bytes")) + 128,
+               need);
+        off += need;
+    }
+    id k = ns_str("@model_path/weights/weight.bin");
+    id v = ns_weight_entry(ns_data_nocopy(buf, 128 + wsize));
+    id wdict = ns_dict(&k, &v, 1);
+    id mil = mil_gen_matmul(total_out, in_dim);
     size_t in_bytes = (size_t)in_dim * SP * sizeof(uint16_t);
-    size_t out_bytes = (size_t)(a_out + b_out) * SP * sizeof(uint16_t);
+    size_t out_bytes = (size_t)total_out * SP * sizeof(uint16_t);
     ANEKernel* r = ane_compile_raw(mil, wdict, 1, &in_bytes, 1, &out_bytes);
     objc_autoreleasePoolPop(pool);
     return r;
+}
+
+ANEKernel* ane_compile_fused_2_blob(const std::string& a_path, int a_out,
+                                     const std::string& b_path, int b_out,
+                                     int in_dim) {
+    const std::string paths[2] = {a_path, b_path};
+    const int outs[2] = {a_out, b_out};
+    return compile_concat_matmul_blob(paths, outs, 2, in_dim);
 }
 
 ANEKernel* ane_compile_fused_3_blob(const std::string& a_path, int a_out,
                                      const std::string& b_path, int b_out,
                                      const std::string& c_path, int c_out,
                                      int in_dim) {
-    void* pool = objc_autoreleasePoolPush();
-    id wdict = blob_weight_dict_3(a_path, "wa", b_path, "wb", c_path, "wc");
-    if (!wdict) { objc_autoreleasePoolPop(pool); return nullptr; }
-    id mil = mil_gen_fused_3(a_out, b_out, c_out, in_dim);
-    size_t in_bytes = (size_t)in_dim * SP * sizeof(uint16_t);
-    size_t out_bytes = (size_t)(a_out + b_out + c_out) * SP * sizeof(uint16_t);
-    ANEKernel* r = ane_compile_raw(mil, wdict, 1, &in_bytes, 1, &out_bytes);
-    objc_autoreleasePoolPop(pool);
-    return r;
+    const std::string paths[3] = {a_path, b_path, c_path};
+    const int outs[3] = {a_out, b_out, c_out};
+    return compile_concat_matmul_blob(paths, outs, 3, in_dim);
 }
 
 ANEKernel* ane_compile_fused_ffn_blob(const std::string& gate_path, const std::string& up_path,
                                        const std::string& down_path, int dim, int inter_ch) {
-    void* pool = objc_autoreleasePoolPush();
-    id wg = load_blob_file(gate_path);
-    id wu = load_blob_file(up_path);
-    id wd = load_blob_file(down_path);
-    if (!wg || !wu || !wd) { objc_autoreleasePoolPop(pool); return nullptr; }
-
-    id keys[]   = { ns_str("@model_path/weights/wg.bin"),
-                    ns_str("@model_path/weights/wu.bin"),
-                    ns_str("@model_path/weights/wd.bin") };
-    id values[] = { ns_weight_entry(wg), ns_weight_entry(wu), ns_weight_entry(wd) };
-    id wdict = ns_dict(keys, values, 3);
-
-    id mil = mil_gen_fused_ffn(dim, inter_ch);
-    size_t in_size = (size_t)dim * SP * sizeof(uint16_t);
-    size_t out_size = (size_t)dim * SP * sizeof(uint16_t);
-    ANEKernel* r = ane_compile_raw(mil, wdict, 1, &in_size, 1, &out_size);
-    objc_autoreleasePoolPop(pool);
-    return r;
+    ANEKernel* gu = ane_compile_fused_2_blob(gate_path, inter_ch, up_path, inter_ch, dim);
+    ANEKernel* down = ane_compile_matmul_blob(down_path, dim, inter_ch);
+    return make_composite(1, gu, down, dim, inter_ch, 0);
 }
 
 } // namespace ane_lm

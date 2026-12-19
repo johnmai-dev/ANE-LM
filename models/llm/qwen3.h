@@ -28,9 +28,11 @@ class Qwen3Model : public LLMModel {
 public:
     ~Qwen3Model() override;
     bool load(const std::string& model_dir) override;
-    float* forward(int token_id, int pos) override;
+    float* forward(int token_id, int pos, bool need_logits = true) override;
+    float* prefill(const std::vector<int>& tokens, int pos0) override;
     void reset() override;
     int vocab_size() const override { return vocab_size_; }
+    int context_capacity() const override { return KV_CACHE_CAPACITY; }
 
 private:
     // Config
@@ -54,7 +56,7 @@ private:
     int rope_cache_len_ = 0;
 
     static constexpr int KV_CACHE_CAPACITY = 2048;
-    static constexpr int LM_HEAD_ANE_CHUNK_MAX = 16384;
+    static constexpr int LM_HEAD_ANE_CHUNK_MAX = 32768;
 
     struct LayerWeights {
         float* input_layernorm = nullptr;

@@ -476,7 +476,7 @@ bool Qwen3Model::forward_full_attn_core(int L, float* x, float* pre_oproj, int p
     return true;
 }
 
-float* Qwen3Model::forward(int token_id, int pos) {
+float* Qwen3Model::forward(int token_id, int pos, bool need_logits) {
     memcpy(x_, embed_tokens_ + (int64_t)token_id * hidden_size_, hidden_size_ * sizeof(float));
 
     float* pre_oproj = scratch_attn_;
@@ -511,6 +511,12 @@ float* Qwen3Model::forward(int token_id, int pos) {
         }
     }
 
+    if (!need_logits) {
+        // Prefill only needs the KV/state side effects. Skip the final norm
+        // and the chunked LM head; logits_ is intentionally left stale.
+        return logits_;
+    }
+
     rmsnorm(x_, x_, final_norm_, hidden_size_, rms_eps_);
 
     if (ane_lm_head_enabled_ && !lm_head_kernels_.empty()) {
@@ -535,6 +541,109 @@ float* Qwen3Model::forward(int token_id, int pos) {
     }
 
     return logits_;
+}
+
+// Chunked prefill (LiteRT-style static signature): process up to
+// ANE_SPATIAL tokens per ANE eval, one token per spatial position of the
+// existing kernels, so no extra ANE models are loaded. Projections and
+// FFN run batched; norms, RoPE, KV append and causal attention stay on
+// CPU per token. The final prompt token goes through forward() so the
+// LM head path is identical to decode.
+float* Qwen3Model::prefill(const std::vector<int>& tokens, int pos0) {
+    const int n = (int)tokens.size();
+    if (n == 0) return nullptr;
+    const int chunk_max = ANE_SPATIAL;
+    std::vector<float> xb((size_t)chunk_max * hidden_size_);
+    std::vector<float> xnb((size_t)chunk_max * hidden_size_);
+    std::vector<float> qkvb((size_t)chunk_max * (q_proj_dim_ + 2 * kv_proj_dim_));
+    std::vector<float> attnb((size_t)chunk_max * full_out_dim_);
+    std::vector<float> outb((size_t)chunk_max * hidden_size_);
+
+    int done = 0;
+    // Leave the last token for forward() (logits); batch the rest.
+    while (done < n - 1) {
+        int batch = std::min(chunk_max, n - 1 - done);
+        for (int s = 0; s < batch; s++) {
+            memcpy(xb.data() + (size_t)s * hidden_size_,
+                   embed_tokens_ + (int64_t)tokens[done + s] * hidden_size_,
+                   hidden_size_ * sizeof(float));
+        }
+        for (int L = 0; L < num_layers_; L++) {
+            auto& lw = layers_[L];
+            auto& cache = kv_caches_[L];
+            for (int s = 0; s < batch; s++) {
+                rmsnorm(xnb.data() + (size_t)s * hidden_size_,
+                        xb.data() + (size_t)s * hidden_size_,
+                        lw.input_layernorm, hidden_size_, rms_eps_);
+            }
+            if (!ane_matbatch(ane_layers_[L].first_proj, qkvb.data(), xnb.data(),
+                              hidden_size_, q_proj_dim_ + 2 * kv_proj_dim_, batch)) {
+                fprintf(stderr, "ANE first_proj batch eval failed at layer %d\n", L);
+                return nullptr;
+            }
+            size_t kv_stride = (size_t)num_kv_heads_ * head_dim_;
+            for (int s = 0; s < batch; s++) {
+                int pos = pos0 + done + s;
+                float* q_raw = qkvb.data() + (size_t)s * (q_proj_dim_ + 2 * kv_proj_dim_);
+                float* k_raw = q_raw + q_proj_dim_;
+                float* v_raw = k_raw + kv_proj_dim_;
+                for (int h = 0; h < num_q_heads_; h++) {
+                    float* qh = q_raw + (size_t)h * head_dim_;
+                    rmsnorm(qh, qh, lw.q_norm, head_dim_, rms_eps_);
+                }
+                for (int h = 0; h < num_kv_heads_; h++) {
+                    float* kh = k_raw + (size_t)h * head_dim_;
+                    rmsnorm(kh, kh, lw.k_norm, head_dim_, rms_eps_);
+                }
+                const float* rope_cos_row = nullptr;
+                const float* rope_sin_row = nullptr;
+                if (pos >= 0 && pos < rope_cache_len_ && rope_cos_ && rope_sin_) {
+                    int half_rot = rot_dim_ / 2;
+                    rope_cos_row = rope_cos_ + (size_t)pos * half_rot;
+                    rope_sin_row = rope_sin_ + (size_t)pos * half_rot;
+                }
+                apply_rope_qwen3(q_raw, k_raw, num_q_heads_, num_kv_heads_,
+                                 head_dim_, pos, rope_theta_, rope_cos_row, rope_sin_row);
+                int slot;
+                if (cache.len < cache.capacity) {
+                    slot = cache.start + cache.len;
+                    if (slot >= cache.capacity) slot -= cache.capacity;
+                    cache.len++;
+                } else {
+                    slot = cache.start;
+                    cache.start++;
+                    if (cache.start >= cache.capacity) cache.start = 0;
+                }
+                memcpy(cache.k_cache + (size_t)slot * kv_stride, k_raw,
+                       kv_stride * sizeof(float));
+                memcpy(cache.v_cache + (size_t)slot * kv_stride, v_raw,
+                       kv_stride * sizeof(float));
+                gqa_attention(attnb.data() + (size_t)s * full_out_dim_, q_raw,
+                              cache.k_cache, cache.v_cache,
+                              num_q_heads_, num_kv_heads_, head_dim_, head_dim_,
+                              cache.start, cache.len, cache.capacity);
+            }
+            if (!ane_matbatch(ane_layers_[L].o_proj, outb.data(), attnb.data(),
+                              full_out_dim_, hidden_size_, batch)) {
+                fprintf(stderr, "ANE o_proj batch eval failed at layer %d\n", L);
+                return nullptr;
+            }
+            for (size_t i = 0; i < (size_t)batch * hidden_size_; i++) xb[i] += outb[i];
+            for (int s = 0; s < batch; s++) {
+                rmsnorm(xnb.data() + (size_t)s * hidden_size_,
+                        xb.data() + (size_t)s * hidden_size_,
+                        lw.post_attention_layernorm, hidden_size_, rms_eps_);
+            }
+            if (!ane_matbatch(ane_layers_[L].fused_ffn, outb.data(), xnb.data(),
+                              hidden_size_, hidden_size_, batch)) {
+                fprintf(stderr, "ANE fused_ffn batch eval failed at layer %d\n", L);
+                return nullptr;
+            }
+            for (size_t i = 0; i < (size_t)batch * hidden_size_; i++) xb[i] += outb[i];
+        }
+        done += batch;
+    }
+    return forward(tokens[n - 1], pos0 + n - 1, true);
 }
 
 } // namespace ane_lm

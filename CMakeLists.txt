@@ -51,6 +51,7 @@ set(CORE_SOURCES
     core/ane_runtime.cpp
     utils.cpp
     generate.cpp
+    benchmark.cpp
 )
 
 set(MODEL_SOURCES
